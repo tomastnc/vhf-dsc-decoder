@@ -1,0 +1,10 @@
+# Core dependencies (decoder + recorder + examples).
+# numpy<2 is required for SciPy compatibility in this codebase.
+# Note: numpy 1.x needs Python <= 3.12.
+numpy>=1.20.0,<2.0
+scipy>=1.7.0
+
+# Optional: only needed to decode MP3/OGG/FLAC input files.
+# Plain WAV (what the recorder produces) works without these.
+# librosa>=0.9.0
+# soundfile>=0.10.0

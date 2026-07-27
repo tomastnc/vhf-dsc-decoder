@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Recordings and generated test signals
+dsc_recordings/
+*.wav
+rtl_fm_stderr.log

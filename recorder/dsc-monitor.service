@@ -1,0 +1,28 @@
+# systemd unit for the DSC channel 70 monitor.
+#
+# Install (adjust paths/user for your system):
+#   sudo cp dsc-monitor.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now dsc-monitor
+#
+# Follow the log with: journalctl -u dsc-monitor -f
+
+[Unit]
+Description=DSC VHF channel 70 monitor (RTL-SDR recorder)
+After=network.target
+
+[Service]
+Type=simple
+# Change to the user that owns the RTL-SDR dongle (must be in group plugdev,
+# or have the rtl-sdr udev rules installed via the rtl-sdr package).
+User=pi
+WorkingDirectory=/home/pi
+ExecStart=/usr/bin/python3 /home/pi/vhf-dsc-decoder/recorder/dsc_monitor.py \
+    --output-dir /home/pi/dsc_recordings
+Restart=always
+RestartSec=10
+# rtl_fm occasionally wedges on USB glitches; a watchdog-style restart
+# via Restart=always recovers unattended operation.
+
+[Install]
+WantedBy=multi-user.target
