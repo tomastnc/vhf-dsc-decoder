@@ -315,15 +315,18 @@ class MessageParser:
                 msg.ecc_valid = (msg.ecc_received == msg.ecc_computed)
 
         # --- Format-specific fields ---
-        # Distress Relay (120): TC1 + distress MMSI + nature + position + time + freq
-        # Selective/Individual (102, 123): TC1 + TC2 + freq
-        # All-ships (114), Group (116): TC1 + TC2 + freq
+        # Individual (120): TC1 + [distress-relay payload | TC2 + freq]
+        # Area/Group/Individual-auto (102, 114, 123): TC1 + TC2 + freq
+        # All ships (116) and Distress (112) have no address field and
+        # re-interpret the header in their own parsers below.
         body_end = (eos[0] - 1) if eos else len(info)  # everything before ECC
 
         if msg.format_code == 120:
             self._parse_distress_relay(msg, info, body_end)
-        elif msg.format_code in (102, 114, 116, 123):
+        elif msg.format_code in (102, 114, 123):
             self._parse_call_with_freq(msg, info, body_end)
+        elif msg.format_code == 116:
+            self._parse_all_ships(msg, info, body_end)
         elif msg.format_code == 112:
             self._parse_distress(msg, info, body_end)
 
@@ -334,7 +337,7 @@ class MessageParser:
         return msg
 
     def _parse_distress_relay(self, msg: DSCMessage, info: List[int], body_end: int):
-        """Distress Relay format 120 has two observed sub-layouts:
+        """Individual call (120) has two observed sub-layouts:
 
         Standard M.493 (full distress data):
             info[11]    TC1 = 112 "Distress relay"
@@ -386,6 +389,57 @@ class MessageParser:
                 # Only accept VHF channels — raw freq codes are usually
                 # MMSI digits from message repetition, not real frequencies
                 if f and f.get('type') == 'vhf_channel':
+                    msg.frequency = f
+
+    def _parse_all_ships(self, msg: DSCMessage, info: List[int], body_end: int):
+        """All ships call (116) has no address field — the info stream
+        starts directly with the category:
+
+            info[0]      category
+            info[1..5]   self-ID
+            info[6]      TC1
+
+        Distress ack/relay (TC1 110/112) then carries the distress payload
+        (same content as the original distress alert):
+            info[7..11]  distress vessel MMSI
+            info[12]     nature of distress
+            info[13..17] position
+            info[18..19] time
+
+        Other all-ships calls: TC2 at info[7], frequency at info[8..10]."""
+        msg.address = "ALL SHIPS"
+        msg.category_code = info[0]
+        msg.category = CATEGORY_CODES.get(info[0])
+        if body_end >= 6:
+            msg.self_id = _decode_mmsi(info[1:6])
+        if body_end < 7:
+            return
+        msg.tc1_code = info[6]
+        msg.tc1 = TELECOMMAND_1_CODES.get(info[6])
+
+        if msg.tc1_code in (110, 112):
+            if body_end >= 12:
+                mmsi = _decode_mmsi(info[7:12])
+                if mmsi:
+                    msg.distress_mmsi = mmsi
+            if body_end >= 13 and info[12] in DISTRESS_NATURE:
+                msg.distress_nature_code = info[12]
+                msg.distress_nature = DISTRESS_NATURE[info[12]]
+            if body_end >= 18:
+                pos = _decode_position(info[13:18])
+                if pos:
+                    msg.position = pos
+            if body_end >= 20:
+                t = _decode_time(info[18:20])
+                if t:
+                    msg.time_utc = t
+        else:
+            if body_end >= 8:
+                msg.tc2_code = info[7]
+                msg.tc2 = TELECOMMAND_2_CODES.get(info[7])
+            if body_end >= 11:
+                f = _decode_frequency(info[8:11])
+                if f:
                     msg.frequency = f
 
     def _parse_call_with_freq(self, msg: DSCMessage, info: List[int], body_end: int):
