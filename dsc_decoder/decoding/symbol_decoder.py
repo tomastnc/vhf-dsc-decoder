@@ -4,7 +4,7 @@ Symbol decoder for DSC messages.
 Converts 10-bit patterns to 7-bit symbols with parity validation.
 """
 
-from typing import Tuple, List
+from typing import List, Optional, Tuple
 from ..protocol.constants import PARITY_TABLE, PARITY_TABLE_INV, BITS_PER_SYMBOL
 
 
@@ -88,6 +88,20 @@ class SymbolDecoder:
             i += BITS_PER_SYMBOL
 
         return symbols
+
+    def decode_stream_positional(self, bitstream: List[int],
+                                 start_offset: int = 0) -> List[Optional[int]]:
+        """Like decode_stream, but a codeword that fails parity becomes None
+        instead of being dropped, so symbol i always starts at bit
+        start_offset + 10*i. Time diversity (DX/RX) depends on positions."""
+        out: List[Optional[int]] = []
+        i = start_offset
+        while i + BITS_PER_SYMBOL <= len(bitstream):
+            bits_10 = ''.join(str(int(bitstream[i + j])) for j in range(BITS_PER_SYMBOL))
+            symbol, is_valid = self.decode_symbol(bits_10)
+            out.append(symbol if is_valid else None)
+            i += BITS_PER_SYMBOL
+        return out
 
     def find_best_alignment(self, bitstream: List[int], num_symbols: int = 20) -> Tuple[int, float]:
         """

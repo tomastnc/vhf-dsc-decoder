@@ -86,6 +86,37 @@ def demodulate_goertzel(samples: np.ndarray, sample_rate: int,
     return bitstream
 
 
+# Number of start phases within one bit that are demodulated. The bit windows
+# used to be fixed from sample 0: if a recording started mid-bit, every window
+# straddled two bits and ~8 of 19 sample phases (22 050 Hz / 1200 baud) never
+# decoded. The working phase window is >= 10 of 18.4 samples wide, so with 4
+# evenly spaced phases (every 4.6 samples) at least two always fall inside it.
+PHASE_COUNT = 4
+
+
+def demodulate_phases(samples: np.ndarray, sample_rate: int,
+                      baud_rate: int = 1200,
+                      f_space: float = 2100.0,
+                      f_mark: float = 1300.0,
+                      n_phases: int = PHASE_COUNT) -> List[np.ndarray]:
+    """
+    Demodulate with bit windows starting at n_phases evenly spaced offsets
+    within one bit period (Goertzel method).
+
+    Bit timing is unknown, so instead of estimating it the caller decodes all
+    returned bitstreams and lets the message parser pick/deduplicate.
+
+    Returns:
+        One bitstream per phase offset
+    """
+    samples_per_bit = sample_rate / baud_rate
+    offsets = [int(round(i * samples_per_bit / n_phases)) for i in range(n_phases)]
+    return [
+        demodulate_goertzel(samples[offset:], sample_rate, baud_rate, f_space, f_mark)
+        for offset in offsets
+    ]
+
+
 def demodulate_bandpass(samples: np.ndarray, sample_rate: int,
                         baud_rate: int = 1200,
                         f_space: float = 2100.0,
@@ -186,6 +217,20 @@ class FSKDemodulator:
             )
         else:
             raise ValueError(f"Unknown demodulation method: {self.method}")
+
+    def demodulate_phases(self, samples: np.ndarray, sample_rate: int) -> List[np.ndarray]:
+        """
+        Demodulate at PHASE_COUNT bit-timing offsets (see demodulate_phases).
+
+        The bandpass method has no per-bit windows to shift, so it returns a
+        single bitstream.
+        """
+        if self.method == 'goertzel':
+            return demodulate_phases(
+                samples, sample_rate, self.baud_rate,
+                self.f_space, self.f_mark
+            )
+        return [self.demodulate(samples, sample_rate)]
 
     def get_signal_strength(self, samples: np.ndarray, sample_rate: int) -> dict:
         """

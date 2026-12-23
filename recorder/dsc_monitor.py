@@ -259,9 +259,10 @@ class DSCMonitorSoftTrigger:
                     self.holdoff_counter = holdoff_chunks
                     self.post_counter = 0
 
-                    # Grab pre-buffer
+                    # Grab pre-buffer. It already ends with this chunk (appended
+                    # above); appending it again saved 0.1 s twice and shifted
+                    # the rest of the call by 12 symbols.
                     self.record_buffer = list(self.pre_buffer)
-                    self.record_buffer.append(audio_chunk)
 
                     space_a = self._goertzel_amplitude(audio_chunk, 1300)
                     mark_a = self._goertzel_amplitude(audio_chunk, 2100)

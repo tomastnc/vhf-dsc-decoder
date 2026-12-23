@@ -11,7 +11,7 @@ The generated burst mimics a routine shore-station test call
 (ITU-R M.493 format 120 "Individual call", TC1 118 "Test"):
 
     dot pattern -> phasing block (DX/RX) -> address + category + self-ID
-    + telecommands -> ECC -> EOS, with DX/RX time diversity.
+    + telecommands -> EOS -> ECC -> EOS EOS, with DX/RX time diversity.
 
 All MMSIs are fictional. The audio is what you would hear on VHF channel 70
 after FM demodulation: 1200 baud FSK, 1300 Hz = bit 1 ("B"), 2100 Hz =
@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from dsc_decoder.protocol.constants import (  # noqa: E402
     PARITY_TABLE, BAUD_RATE, F_MARK, F_SPACE,
-    SYMBOL_PREAMBLE, SYMBOL_EOS, SYMBOL_RQ,
+    SYMBOL_PREAMBLE, SYMBOL_RQ,
 )
 
 RX_PHASING = [111, 110, 109, 108, 107, 106, 105, 104]
@@ -47,12 +47,15 @@ def mmsi_symbols(mmsi: str) -> list:
 
 def build_info_symbols(fmt: int, address: str, category: int,
                        self_id: str, tc1: int, tc2: int, eos: int) -> list:
-    """Build the DX information stream: header + telecommands + ECC + EOS."""
+    """Build the DX information stream: header + telecommands + EOS + ECC.
+
+    The ECC follows the EOS and is the XOR of the format specifier and every
+    information symbol including the EOS (M.493 Annex 1 section 3.1)."""
     info = mmsi_symbols(address) + [category] + mmsi_symbols(self_id) + [tc1, tc2]
     ecc = fmt
-    for s in info:
+    for s in info + [eos]:
         ecc ^= s & 0x7F
-    return info + [ecc, eos]
+    return info + [eos, ecc]
 
 
 def interleave_on_air(fmt: int, info: list) -> list:
@@ -64,7 +67,8 @@ def interleave_on_air(fmt: int, info: list) -> list:
       even pos 16+2k   DX info[k]
       odd  pos >= 17   RX echo of the DX symbol sent 5 positions earlier
     """
-    dx = [SYMBOL_PREAMBLE] * 6 + [fmt, fmt] + info + [SYMBOL_EOS, SYMBOL_EOS]
+    eos = info[-2]  # the EOS is sent once before the ECC and twice after it
+    dx = [SYMBOL_PREAMBLE] * 6 + [fmt, fmt] + info + [eos, eos]
     on_air = [0] * (2 * len(dx))
     for i, s in enumerate(dx):
         on_air[2 * i] = s

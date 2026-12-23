@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from .audio.loader import load_audio, get_audio_info
+from .audio.repeated_block import drop_repeated_block
 from .demodulation.fsk_demod import FSKDemodulator
 from .demodulation.band_detector import DSCBandDetector
 from .decoding.symbol_decoder import SymbolDecoder
@@ -108,6 +109,7 @@ Examples:
             print("Step 1: Loading and preprocessing audio...")
 
         samples, sample_rate = load_audio(str(args.audio_file), target_sr=22050)
+        samples = drop_repeated_block(samples)
 
         if args.debug:
             print(f"  Loaded {len(samples)} samples at {sample_rate} Hz")
@@ -144,10 +146,12 @@ Examples:
             f_space=detected_params['f_space'],
             f_mark=detected_params['f_mark']
         )
-        bitstream = demodulator.demodulate(samples, sample_rate)
+        # One bitstream per bit-timing phase (timing is unknown, see fsk_demod)
+        bitstreams = demodulator.demodulate_phases(samples, sample_rate)
+        bitstream = bitstreams[0]
 
         if args.debug:
-            print(f"  Extracted {len(bitstream)} bits")
+            print(f"  Extracted {len(bitstream)} bits x {len(bitstreams)} phase(s)")
             signal_strength = demodulator.get_signal_strength(samples[:1000], sample_rate)
             print(f"  Signal strength - Space: {signal_strength['space']:.2f}, " +
                   f"Mark: {signal_strength['mark']:.2f}")
@@ -166,22 +170,25 @@ Examples:
 
         symbol_decoder = SymbolDecoder()
         all_decoded_symbols = []
-        bits_list = bitstream.tolist()
+        for phase_idx, phase_bits in enumerate(bitstreams):
+            bits_list = phase_bits.tolist()
+            for offset in range(10):
+                stream = symbol_decoder.decode_stream(bits_list, start_offset=offset)
+                syms_only = [s for s, _ in stream]
+                for ph_idx in find_all_phasings(syms_only):
+                    # Window spans phasing block + ~50 symbols of message body
+                    window = stream[ph_idx: ph_idx + PHASING_LEN + 100]
+                    if len(window) >= 25:
+                        all_decoded_symbols.append(window)
+                        if args.debug:
+                            valid_count = sum(1 for _, v in window if v)
+                            print(f"  Phase {phase_idx}, offset {offset}, phasing@{ph_idx}: " +
+                                  f"{len(window)} symbols, {valid_count} valid " +
+                                  f"({valid_count / len(window) * 100:.1f}%)")
 
-        for offset in range(10):
-            stream = symbol_decoder.decode_stream(bits_list, start_offset=offset)
-            syms_only = [s for s, _ in stream]
-            for ph_idx in find_all_phasings(syms_only):
-                # Window spans phasing block + ~50 symbols of message body
-                window = stream[ph_idx: ph_idx + PHASING_LEN + 100]
-                if len(window) >= 25:
-                    all_decoded_symbols.append(window)
-                    if args.debug:
-                        valid_count = sum(1 for _, v in window if v)
-                        print(f"  Offset {offset}, phasing@{ph_idx}: " +
-                              f"{len(window)} symbols, {valid_count} valid " +
-                              f"({valid_count / len(window) * 100:.1f}%)")
-
+        if not all_decoded_symbols:
+            from .decoding.diversity import decode_diversity
+            all_decoded_symbols = [[]] if decode_diversity(bitstreams) else []
         if not all_decoded_symbols:
             print("No DSC messages found in the audio file.")
             print("\nTips:")
@@ -211,11 +218,14 @@ Examples:
 
         message_parser = MessageParser()
 
-        if args.all_messages:
-            messages = message_parser.parse_multiple(all_decoded_symbols)
-        else:
+        # Time diversity (DX/RX + ECC) first; classic parse as fallback
+        from .decoding.diversity import decode_bitstreams
+        messages = decode_bitstreams(bitstreams, all_decoded_symbols)
+        if not messages:
             best_message = message_parser.extract_best_message(all_decoded_symbols)
             messages = [best_message] if best_message else []
+        elif not args.all_messages:
+            messages = messages[:1]
 
         if args.debug:
             print(f"  Parsed {len(messages)} message(s)")

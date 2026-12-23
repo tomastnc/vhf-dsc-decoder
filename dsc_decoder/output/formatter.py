@@ -98,7 +98,7 @@ class OutputFormatter:
         # ECC: formula not yet verified against M.493 spec - show raw byte only in debug
         if show_debug and msg.ecc_received is not None:
             lines.append(f"{'ECC raw byte:':22} {msg.ecc_received} "
-                         f"(computed {msg.ecc_computed}, formula unverified)")
+                         f"(computed {msg.ecc_computed})")
 
         # Status
         lines.append("")

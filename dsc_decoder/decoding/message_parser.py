@@ -115,11 +115,10 @@ def _decode_time(symbols: List[int]) -> Optional[str]:
 
 
 def _decode_frequency(symbols: List[int]) -> Optional[Dict[str, Any]]:
-    """3 symbols (6 digits) -> frequency/channel info per M.493 Annex 3.
+    """3 symbols (6 digits HM TM M H T U) -> frequency/channel, M.493 Table 5.
 
-    Observed formats from captured coast-station broadcasts:
-      9000XX -> VHF simplex channel XX (e.g. 900066 = Ch 66, 900016 = Ch 16)
-      9100XX -> VHF duplex channel XX
+      90MHTU -> VHF channel HTU. M=0: used as in RR Appendix 18 (which may be
+                duplex), M=1/2: ship/coast transmit frequency used as simplex.
       All-9s -> no information
     HF frequencies are encoded as 100 Hz units (not currently decoded)."""
     if len(symbols) < 3:
@@ -131,14 +130,12 @@ def _decode_frequency(symbols: List[int]) -> Optional[Dict[str, Any]]:
     if d == '9' * 6:
         return None
 
-    if d.startswith('9000') and d[4:6].isdigit():
-        ch = int(d[4:6])
+    mode = {'0': '', '1': ' (simplex, ship frequency)',
+            '2': ' (simplex, coast frequency)'}.get(d[2])
+    if d.startswith('90') and mode is not None:
+        ch = int(d[3:6])
         return {'type': 'vhf_channel', 'channel': ch,
-                'description': f"VHF Channel {ch} (simplex)", 'raw': d}
-    if d.startswith('9100') and d[4:6].isdigit():
-        ch = int(d[4:6])
-        return {'type': 'vhf_channel', 'channel': ch,
-                'description': f"VHF Channel {ch} (duplex)", 'raw': d}
+                'description': f"VHF Channel {ch}{mode}", 'raw': d}
 
     return {'type': 'raw', 'description': f"Freq code {d}", 'raw': d}
 
@@ -216,6 +213,7 @@ class DSCMessage:
 
         # Frequency / subsequent communication
         self.frequency: Optional[Dict[str, Any]] = None
+        self.subsequent_comm: Optional[str] = None  # distress calls only
 
         # End-of-sequence and integrity
         self.eos_marker: Optional[str] = None
@@ -227,6 +225,7 @@ class DSCMessage:
         self.info_symbols: List[int] = []
         self.raw_symbols: List[int] = []
         self.phasing_idx: Optional[int] = None
+        self.bit_start: Optional[int] = None  # set by time-diversity decoding
         self.is_valid: bool = False
         self.confidence: float = 0.0
 
@@ -244,6 +243,7 @@ class DSCMessage:
             'position': self.position,
             'time_utc': self.time_utc,
             'frequency': self.frequency,
+            'subsequent_comm': self.subsequent_comm,
             'eos_marker': self.eos_marker,
             'ecc_valid': self.ecc_valid,
             'is_valid': self.is_valid,
@@ -306,12 +306,11 @@ class MessageParser:
             eos_idx, eos_name = eos
             msg.eos_marker = eos_name
 
-            # ECC sits immediately before EOS marker
-            if eos_idx >= 1:
-                msg.ecc_received = info[eos_idx - 1]
-                # ECC is XOR over format spec + info[0..ecc_pos-1]
-                ecc_input = [msg.format_code] + info[:eos_idx - 1]
-                msg.ecc_computed = _compute_ecc(ecc_input)
+            # ECC follows the EOS marker and is the XOR of format spec + info
+            # including EOS. None (unknown) if the recording ends before it.
+            if eos_idx + 1 < len(info):
+                msg.ecc_received = info[eos_idx + 1]
+                msg.ecc_computed = _compute_ecc([msg.format_code] + info[:eos_idx + 1])
                 msg.ecc_valid = (msg.ecc_received == msg.ecc_computed)
 
         # --- Format-specific fields ---
@@ -319,7 +318,7 @@ class MessageParser:
         # Area/Group/Individual-auto (102, 114, 123): TC1 + TC2 + freq
         # All ships (116) and Distress (112) have no address field and
         # re-interpret the header in their own parsers below.
-        body_end = (eos[0] - 1) if eos else len(info)  # everything before ECC
+        body_end = eos[0] if eos else len(info)  # everything before EOS
 
         if msg.format_code == 120:
             self._parse_distress_relay(msg, info, body_end)
@@ -405,6 +404,7 @@ class MessageParser:
             info[12]     nature of distress
             info[13..17] position
             info[18..19] time
+            info[20]     type of subsequent communication
 
         Other all-ships calls: TC2 at info[7], frequency at info[8..10]."""
         msg.address = "ALL SHIPS"
@@ -433,6 +433,8 @@ class MessageParser:
                 t = _decode_time(info[18:20])
                 if t:
                     msg.time_utc = t
+            if body_end >= 21:
+                msg.subsequent_comm = TELECOMMAND_1_CODES.get(info[20])
         else:
             if body_end >= 8:
                 msg.tc2_code = info[7]
@@ -476,17 +478,25 @@ class MessageParser:
             t = _decode_time(info[11:13])
             if t:
                 msg.time_utc = t
+        if body_end >= 14:
+            msg.subsequent_comm = TELECOMMAND_1_CODES.get(info[13])
 
     def parse_multiple(self, all_symbols: List[List[Tuple[int, bool]]]) -> List[DSCMessage]:
-        """Parse each candidate stream; deduplicate by key fields."""
+        """Parse each candidate stream; deduplicate by key fields.
+
+        Of several copies of the same message, one with a valid ECC wins."""
         messages = [self.parse(s) for s in all_symbols]
-        seen = set()
+        seen: Dict[tuple, int] = {}
         unique: List[DSCMessage] = []
         for m in messages:
             key = (m.format_code, m.self_id, m.address, m.distress_mmsi)
-            if m.is_valid and key not in seen:
-                seen.add(key)
+            if not m.is_valid:
+                continue
+            if key not in seen:
+                seen[key] = len(unique)
                 unique.append(m)
+            elif m.ecc_valid and not unique[seen[key]].ecc_valid:
+                unique[seen[key]] = m
         return unique if unique else messages
 
     def extract_best_message(self, all_symbols: List[List[Tuple[int, bool]]]) -> Optional[DSCMessage]:

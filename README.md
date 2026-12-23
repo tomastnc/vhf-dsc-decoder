@@ -197,12 +197,14 @@ python -m dsc_decoder recording.wav --demod bandpass # alternative demodulator
 ```mermaid
 flowchart TD
     A["Load audio<br/>(resample to 22050 Hz mono)"] --> B["Band detection<br/>try VHF (1200 Bd) and HF (100 Bd)<br/>parameters, keep whichever<br/>demodulates into valid symbols"]
-    B --> C["FSK demodulation<br/>Goertzel energy at mark/space<br/>per bit period → bitstream"]
+    B --> C["FSK demodulation<br/>Goertzel energy at mark/space<br/>at 4 bit-timing phases → 4 bitstreams"]
     C --> D["Symbol decoding<br/>10-bit patterns → symbols 0–127<br/>tried at all 10 bit offsets<br/>+ parity validation"]
     D --> E["Phasing search<br/>find DX=125 / RX=111…104<br/>pattern in every symbol stream"]
     E --> F["Message parsing<br/>extract DX info stream,<br/>MMSIs, category, telecommands,<br/>position/time if present"]
+    D --> T["Time diversity<br/>keep symbol positions, vote DX + RX echo<br/>over all phases, ECC settles conflicts"]
     F --> G["ECC check + dedup<br/>XOR check character,<br/>merge the ~5 repetitions"]
-    G --> H["Best message<br/>(highest confidence + most fields)"]
+    T --> G
+    G --> H["Messages<br/>(ECC-confirmed first)"]
 ```
 
 Two details make this robust on weak signals:
@@ -214,6 +216,16 @@ Two details make this robust on weak signals:
 - **The parity code doubles as a sync detector.** Only 128 of 1024 possible
   10-bit patterns are valid symbols; a misaligned stream immediately shows a
   low validity ratio.
+- **Bit timing is not assumed.** A recording can start anywhere inside a bit,
+  so the audio is demodulated at four evenly spaced start phases within one
+  bit and every phase is searched.
+- **Time diversity is actually used.** Every symbol is sent twice (DX and an
+  RX echo five positions later). The decoder keeps the position of symbols
+  that fail parity instead of dropping them, takes each symbol from whichever
+  copy survived, merges the votes from all bit phases and lets the ECC choose
+  when the two copies disagree (at most two such symbols). A message decoded
+  this way is only reported when its ECC checks; a symbol lost in both copies
+  is never filled in from the ECC.
 
 ### Output fields
 
@@ -227,8 +239,9 @@ Two details make this robust on weak signals:
 | `distress_mmsi`, `distress_nature` | Only in distress alerts/relays |
 | `position`, `time_utc` | Only present when the message carries them (most routine traffic does not) |
 | `frequency` | Proposed working channel, e.g. VHF channel for subsequent voice contact |
+| `subsequent_comm` | Distress alert/acknowledgement only: type of subsequent communication (e.g. voice) |
 | `eos_marker` | `RQ` (ack requested) / `BQ` (ack) / `EOS` |
-| `ecc_valid` | Whether the transmitted check character matches |
+| `ecc_valid` | `true` = the check character confirms the message. `false`/`null` = not confirmed (often a weak copy), not proof that it is wrong |
 | `confidence` | Fraction of symbols with valid parity (0–1) |
 
 ---
@@ -254,7 +267,7 @@ telecommands, EOS markers).
 │  Dot pattern   │  Phasing block (16 symbols)  │  Message (DX/RX interleaved) │
 │  1010101010…   │  DX: 125 125 125 125 125 125 │  address ─ category ─ selfID │
 │  (bit sync)    │      fmt fmt                 │  ─ telecommands ─ [payload]  │
-│                │  RX: 111 110 109 108 107 106 │  ─ ECC ─ EOS                 │
+│                │  RX: 111 110 109 108 107 106 │  ─ EOS ─ ECC ─ EOS EOS       │
 │                │      105 104                 │                              │
 └────────────────┴──────────────────────────────┴──────────────────────────────┘
 ```
@@ -273,10 +286,11 @@ symbol:     info[0] echo(fmt) info[1] echo(fmt) info[2] echo(i0) info[3]
                                         repeat of info[0] from pos 16
 ```
 
-**Integrity:** the message ends with an ECC symbol — the XOR of the format
-specifier and all information symbols — followed by an end-of-sequence marker
-(117 = ack requested, 122 = ack, 127 = other). On top of that, each individual
-symbol carries its own parity field.
+**Integrity:** the information is closed by an end-of-sequence marker
+(117 = ack requested, 122 = ack, 127 = other), then comes the ECC symbol — the
+XOR of the format specifier and all information symbols **including the
+EOS** — and the EOS is sent twice more. On top of that, each individual symbol
+carries its own parity field.
 
 `examples/generate_test_signal.py` implements the transmit side of all of the
 above in ~150 lines and is a good place to see the structure concretely.
@@ -291,7 +305,9 @@ vhf-dsc-decoder/
 │   ├── dsc_monitor.py        # RTL-SDR soft-trigger recorder (numpy only)
 │   └── dsc-monitor.service   # systemd unit template
 ├── dsc_decoder/
-│   ├── audio/loader.py       # WAV loading via scipy (librosa only for MP3/OGG)
+│   ├── audio/
+│   │   ├── loader.py         # WAV loading via scipy (librosa only for MP3/OGG)
+│   │   └── repeated_block.py # remove a chunk saved twice by older recorder versions
 │   ├── demodulation/
 │   │   ├── band_detector.py  # VHF vs HF auto-detection (by trial demodulation)
 │   │   ├── fsk_demod.py      # Goertzel / bandpass FSK demodulators
@@ -299,7 +315,8 @@ vhf-dsc-decoder/
 │   ├── decoding/
 │   │   ├── symbol_decoder.py # 10-bit → symbol + parity validation
 │   │   ├── sync_detector.py  # bit-alignment and message-structure search
-│   │   └── message_parser.py # phasing, DX/RX, field extraction, ECC
+│   │   ├── message_parser.py # phasing, DX/RX, field extraction, ECC
+│   │   └── diversity.py      # time-diversity decoding (DX/RX votes, ECC as judge)
 │   ├── protocol/
 │   │   ├── constants.py      # M.493 tables: parity, formats, telecommands
 │   │   └── fields.py         # MMSI / position / time field decoding
@@ -307,6 +324,7 @@ vhf-dsc-decoder/
 │   └── cli.py                # python -m dsc_decoder …
 ├── examples/
 │   └── generate_test_signal.py  # synthesize a valid DSC burst as WAV
+├── tests/                    # python -m pytest tests/  (no radio needed)
 ├── requirements.txt
 └── README.md
 ```
@@ -341,7 +359,29 @@ Things that cost real debugging time — shared so you don't repeat them:
    *every* decoded symbol stream at *every* bit offset finds messages that a
    preamble-first detector misses.
 
-5. **One process per dongle.** `rtl_fm`, `rtl_test`, SDR GUIs — only one can
+5. **The ECC comes after the EOS.** It is easy to read the symbol *before*
+   the end-of-sequence marker as the check character — and then almost no
+   message validates. M.493: EOS, then ECC (XOR of format + info + EOS), then
+   EOS twice more. A check that fails on most good-looking messages is a
+   measurement of your parser, not of the radio link.
+
+6. **A no-op with a promising name can hide a missing step.** The bit windows
+   were laid out from sample 0 and the "clock recovery" did nothing, so a
+   recording that started mid-bit straddled two bits in every window and
+   never decoded. Demodulating at several start phases fixed it.
+
+7. **Off-by-one in a ring buffer can repeat audio.** The trigger chunk was put
+   in the pre-buffer *and* appended to the recording, so 0.1 s (12 symbols)
+   was saved twice in the middle of almost every call and everything after it
+   was shifted. The recorder is fixed; `drop_repeated_block` removes the
+   repeat from older recordings (real noise never repeats bit-identically).
+
+8. **Dropping bad symbols destroys time diversity.** Skipping a codeword that
+   fails parity shifts every later symbol, so the DX/RX pairing is lost and a
+   single bit error loses the call although its echo is intact. Keep the
+   position, mark it unknown, and read the other copy.
+
+9. **One process per dongle.** `rtl_fm`, `rtl_test`, SDR GUIs — only one can
    own the RTL-SDR at a time. Stop the monitor service before manual tests.
 
 ## Known limitations
@@ -355,8 +395,9 @@ Things that cost real debugging time — shared so you don't repeat them:
 - HF DSC (100 baud) is auto-detected and demodulated, but the field parsing
   focuses on VHF-style calls; HF frequency encodings are only partially
   interpreted.
-- Frequency/channel decoding covers the common VHF channel encodings
-  (`9000xx`/`9100xx`); exotic encodings from M.493 Annex 3 are reported raw.
+- Frequency/channel decoding covers VHF channels (`90MHTU`, M.493 Table 5:
+  M=0 channel per Appendix 18, M=1/2 ship/coast frequency used as simplex);
+  other encodings are reported raw.
 
 ## Tuning tips
 
