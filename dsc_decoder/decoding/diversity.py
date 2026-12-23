@@ -189,6 +189,12 @@ def _is_alarm(m: DSCMessage) -> bool:
             or m.tc1_code in (110, 112))
 
 
+def default_selection(messages: List[DSCMessage]) -> List[DSCMessage]:
+    """One message for the default (non --all-messages) view: the first one,
+    plus every distress/urgency call so that none is hidden behind it."""
+    return [m for i, m in enumerate(messages) if i == 0 or _is_alarm(m)]
+
+
 def decode_bitstreams(bitstreams, windows) -> List[DSCMessage]:
     """Classic parse of the phasing windows combined with time diversity."""
     parser = MessageParser()
@@ -196,5 +202,5 @@ def decode_bitstreams(bitstreams, windows) -> List[DSCMessage]:
     return combine(classic, decode_diversity(bitstreams))
 
 
-__all__ = ["decode_diversity", "combine", "decode_bitstreams",
+__all__ = ["decode_diversity", "combine", "decode_bitstreams", "default_selection",
            "symbols_at_every_bit"]

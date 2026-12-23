@@ -10,7 +10,7 @@ one bit error shifts every later symbol and breaks the DX/RX interleave.
 
 import random
 
-from dsc_decoder.decoding.diversity import combine, decode_diversity
+from dsc_decoder.decoding.diversity import combine, decode_diversity, default_selection
 from dsc_decoder.decoding.message_parser import (
     PHASING_LEN, MessageParser, _compute_ecc, find_all_phasings)
 from dsc_decoder.decoding.symbol_decoder import SymbolDecoder
@@ -170,3 +170,17 @@ def test_combine_never_drops_unconfirmed_distress_or_urgency():
         m.self_id = f"{fmt}{cat}{tc1}"
         keep.append(m)
     assert combine(keep, [good]) == [good] + keep
+
+
+def test_default_selection_never_hides_distress_or_urgency():
+    """Without --all-messages the CLI shows one message, but never at the cost
+    of a distress/urgency call that sorted later in the list."""
+    routine = decode_diversity([to_bits(on_air())])[0]
+    alarm = MessageParser().parse([(s, True) for s in on_air()])
+    alarm.format_code, alarm.ecc_valid, alarm.self_id = 112, False, "alarm"
+    other = MessageParser().parse([(s, True) for s in on_air()])
+    other.self_id = "other"
+    assert default_selection([routine, other, alarm]) == [routine, alarm]
+    assert default_selection([alarm, routine]) == [alarm]
+    assert default_selection([routine, other]) == [routine]
+    assert default_selection([]) == []

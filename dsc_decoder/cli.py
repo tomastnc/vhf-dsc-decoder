@@ -219,13 +219,17 @@ Examples:
         message_parser = MessageParser()
 
         # Time diversity (DX/RX + ECC) first; classic parse as fallback
-        from .decoding.diversity import decode_bitstreams
+        from .decoding.diversity import decode_bitstreams, default_selection
         messages = decode_bitstreams(bitstreams, all_decoded_symbols)
         if not messages:
             best_message = message_parser.extract_best_message(all_decoded_symbols)
             messages = [best_message] if best_message else []
         elif not args.all_messages:
-            messages = messages[:1]
+            shown = default_selection(messages)
+            if len(shown) < len(messages):
+                print(f"({len(messages) - len(shown)} more message(s) in the file; "
+                      f"use --all-messages)", file=sys.stderr)
+            messages = shown
 
         if args.debug:
             print(f"  Parsed {len(messages)} message(s)")
